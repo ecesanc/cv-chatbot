@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 
 import requests
 from flask import Flask, jsonify, render_template, request
@@ -15,6 +16,12 @@ MODELS = [
     for m in os.environ.get("GEMMA_MODELS", "gemma-4-26b-a4b-it,gemma-4-31b-it").split(",")
     if m.strip()
 ]
+# Optional backup models (comma separated), used only if both Gemma models are overloaded.
+FALLBACK_MODELS = [
+    m.strip() for m in os.environ.get("FALLBACK_MODELS", "").split(",") if m.strip()
+]
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+TOTAL_BUDGET_SECONDS = 24  # gunicorn kills a request after 30 s
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 # ---------------------------------------------------------------------------
@@ -115,29 +122,40 @@ def extract_text(payload: dict) -> str:
 
 
 def ask_model(contents: list) -> str | None:
-    for model in MODELS:
-        try:
-            r = requests.post(
-                API_URL.format(model=model),
-                headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
-                json={
-                    "contents": contents,
-                    "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1024},
-                },
-                timeout=40,
-            )
-        except requests.RequestException as exc:
-            log.warning("Gemma request failed (model=%s): %s", model, exc)
-            continue
+    deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
+    for model in MODELS + FALLBACK_MODELS:
+        for attempt in range(1, 4):
+            remaining = deadline - time.monotonic()
+            if remaining < 2:
+                log.warning("Time budget used up before an answer was found")
+                return None
+            try:
+                r = requests.post(
+                    API_URL.format(model=model),
+                    headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
+                    json={
+                        "contents": contents,
+                        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1024},
+                    },
+                    timeout=min(15, remaining),
+                )
+            except requests.RequestException as exc:
+                log.warning("Gemma request failed (model=%s, try=%s): %s", model, attempt, exc)
+                time.sleep(1)
+                continue
 
-        # This is the status code check: 200 means the chatbot is connected and working.
-        log.info("Gemma API response: model=%s status=%s", model, r.status_code)
-        if r.status_code == 200:
-            text = extract_text(r.json())
-            if text:
-                return text
-        else:
+            # Status check: 200 means the chatbot is connected and working.
+            log.info("Gemma API response: model=%s try=%s status=%s", model, attempt, r.status_code)
+            if r.status_code == 200:
+                text = extract_text(r.json())
+                if text:
+                    return text
+                break  # empty answer: try the next model
             log.warning("Gemma API error body: %s", r.text[:300])
+            if r.status_code in RETRY_STATUSES:
+                time.sleep(1.5 * attempt)  # temporary overload: wait and retry
+                continue
+            break  # permanent error (bad key, unknown model): next model
     return None
 
 
