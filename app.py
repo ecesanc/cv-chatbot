@@ -21,7 +21,7 @@ FALLBACK_MODELS = [
     m.strip() for m in os.environ.get("FALLBACK_MODELS", "").split(",") if m.strip()
 ]
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-TOTAL_BUDGET_SECONDS = 24  # gunicorn kills a request after 30 s
+TOTAL_BUDGET_SECONDS = 85  # Render cuts requests off after about 100 s
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 # ---------------------------------------------------------------------------
@@ -137,7 +137,7 @@ def ask_model(contents: list) -> str | None:
                         "contents": contents,
                         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1024},
                     },
-                    timeout=min(15, remaining),
+                    timeout=min(45, remaining),
                 )
             except requests.RequestException as exc:
                 log.warning("Gemma request failed (model=%s, try=%s): %s", model, attempt, exc)
